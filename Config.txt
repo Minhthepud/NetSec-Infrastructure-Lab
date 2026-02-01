@@ -1,0 +1,381 @@
+========================================================
+1. Router R1 (Gateway - VPN Headend)
+========================================================
+enable
+configure terminal
+hostname R1
+
+! --- Basic Interface Configuration ---
+interface GigabitEthernet0/0
+ description Connect_to_ASA_Outside
+ ip address 209.165.201.1 255.255.255.240
+ no shutdown
+ exit
+
+interface Serial0/3/0
+ description Connect_to_R2_ISP
+ ip address 10.10.10.1 255.255.255.252
+ no shutdown
+ exit
+
+! --- Routing (OSPF & Static) ---
+router ospf 1
+ network 209.165.201.0 0.0.0.15 area 0
+ exit
+ip route 0.0.0.0 0.0.0.0 10.10.10.2
+
+! --- Security: Passwords & Banner ---
+service password-encryption
+security passwords min-length 10
+enable secret ciscoenapa55
+banner motd @
+*** WARNING: This system is for authorized users only. ***
+*** Any unauthorized access is prohibited. ***
+@
+
+! --- Security: SSH & AAA ---
+ip domain-name ccnasecurity.bkacad
+crypto key generate rsa general-keys modulus 1024
+ip ssh version 2
+username admin01 privilege 15 secret admin01pa55
+aaa new-model
+radius-server host 209.165.201.5 key radiuskey123
+aaa authentication login default group radius local
+
+! --- Security: Line VTY & Console ---
+line console 0
+ password ciscoconpa55
+ login
+ exec-timeout 15 0
+ logging synchronous
+ exit
+line vty 0 4
+ transport input ssh
+ exec-timeout 15 0
+ exit
+
+! --- Login Protection ---
+login block-for 60 attempts 2 within 30
+login on-failure log
+
+! --- IPSec VPN Configuration (Site-to-Site to R3) ---
+license boot module c2900 technology-package securityk9
+! (Luu y: Can save va reload de license co hieu luc)
+
+access-list 110 permit ip 209.165.201.0 0.0.0.255 172.16.10.0 0.0.0.255
+
+crypto isakmp policy 10
+ encryption aes 256
+ hash sha
+ authentication pre-share
+ group 5
+ lifetime 3600
+ exit
+
+crypto isakmp key ciscovpnpa55 address 10.20.20.2
+
+crypto ipsec transform-set vpn esp-aes 256 esp-sha-hmac
+crypto map cmap 10 ipsec-isakmp
+ set peer 10.20.20.2
+ set transform-set vpn
+ set pfs group5
+ match address 110
+ exit
+
+! Apply Crypto Map to WAN Interface
+interface Serial0/3/0
+ crypto map cmap
+ exit
+
+end
+write
+
+========================================================
+2. Router R2 (ISP Router)
+========================================================
+enable
+configure terminal
+hostname R2
+
+! --- Interfaces ---
+interface GigabitEthernet0/1
+ description Connect_to_Internet_PC
+ ip address 172.16.20.1 255.255.255.240
+ no shutdown
+ exit
+
+interface Serial0/3/0
+ description Connect_to_R1
+ ip address 10.10.10.2 255.255.255.252
+ no shutdown
+ exit
+
+interface Serial0/3/1
+ description Connect_to_R3
+ ip address 10.20.20.1 255.255.255.252
+ no shutdown
+ exit
+
+! --- Static Routing ---
+ip route 172.16.10.0 255.255.255.0 10.20.20.2
+ip route 209.165.201.0 255.255.255.240 10.10.10.1
+ip route 192.168.0.0 255.255.0.0 10.10.10.1
+
+! --- Basic Security ---
+enable secret ciscoenapa55
+line vty 0 4
+ password ciscovtypa55
+ login
+ exec-timeout 15 0
+ exit
+
+end
+write
+
+========================================================
+3. Router R3 (HCM Site - VPN Remote & ZBF)
+========================================================
+enable
+configure terminal
+hostname R3
+
+! --- Interfaces ---
+interface GigabitEthernet0/0
+ description LAN_HCM
+ ip address 172.16.10.1 255.255.255.240
+ no shutdown
+ exit
+
+interface Serial0/3/1
+ description WAN_to_R2
+ ip address 10.20.20.2 255.255.255.252
+ no shutdown
+ exit
+
+! --- Routing ---
+ip route 0.0.0.0 0.0.0.0 10.20.20.1
+
+! --- IPSec VPN Configuration ---
+license boot module c2900 technology-package securityk9
+
+access-list 110 permit ip 172.16.10.0 0.0.0.255 209.165.201.0 0.0.0.255
+
+crypto isakmp policy 10
+ encryption aes 256
+ hash sha
+ authentication pre-share
+ group 5
+ lifetime 3600
+ exit
+
+crypto isakmp key ciscovpnpa55 address 10.10.10.1
+
+crypto ipsec transform-set vpn esp-aes 256 esp-sha-hmac
+crypto map cmap 10 ipsec-isakmp
+ set peer 10.10.10.1
+ set transform-set vpn
+ set pfs group5
+ match address 110
+ exit
+
+interface Serial0/3/1
+ crypto map cmap
+ exit
+
+! --- Zone-Based Firewall (ZBF) Configuration ---
+zone security in-zone
+zone security out-zone
+exit
+
+! Class-map & Policy-map
+access-list 110 permit ip any 172.16.10.0 0.0.0.255
+access-list 110 permit ip 209.165.201.0 0.0.0.255 172.16.10.0 0.0.0.255
+! (Luu y: ACL 110 o day dang duoc dung cho ca VPN va ZBF trong script goc, can than conflict)
+
+class-map type inspect match-all internal-cmap
+ match access-group 110
+ exit
+
+policy-map type inspect in2out-pmap
+ class type inspect internal-cmap
+  inspect
+ exit
+ exit
+
+! Zone Pairs
+zone-pair security in2out-zpair source in-zone destination out-zone
+ service-policy type inspect in2out-pmap
+ exit
+
+zone-pair security out2in-zpair source out-zone destination in-zone
+ service-policy type inspect in2out-pmap
+ exit
+
+! Apply Zones to Interfaces
+interface GigabitEthernet0/0
+ zone-member security in-zone
+ exit
+
+interface Serial0/3/1
+ zone-member security out-zone
+ exit
+
+end
+write
+
+========================================================
+4. ASA Firewall (Headquarters)
+========================================================
+enable
+configure terminal
+hostname CCNAS-ASA
+domain-name ccnasecurity.bkacad
+enable password ciscoenapa55
+
+! --- Interfaces & Nameif ---
+interface GigabitEthernet1/1
+ nameif dmz
+ security-level 50
+ ip address 192.168.2.1 255.255.255.0
+ no shutdown
+ exit
+
+interface GigabitEthernet1/2
+ nameif outside
+ security-level 0
+ ip address 209.165.201.2 255.255.255.240
+ no shutdown
+ exit
+
+interface GigabitEthernet1/3
+ nameif inside
+ security-level 100
+ ip address 192.168.1.1 255.255.255.0
+ no shutdown
+ exit
+
+! --- Routing ---
+router ospf 1
+ network 192.168.1.0 255.255.255.0 area 0
+ network 192.168.2.0 255.255.255.0 area 0
+ network 209.165.201.0 255.255.255.240 area 0
+ default-information originate
+ exit
+route outside 0.0.0.0 0.0.0.0 209.165.201.1
+
+! --- Objects & NAT ---
+object network obj-in
+ subnet 192.168.1.0 255.255.255.0
+ nat (inside,outside) dynamic interface
+ exit
+
+object network obj-dmz
+ host 192.168.2.10
+ nat (dmz,outside) static 209.165.201.5
+ exit
+
+object network dmz-in
+ subnet 192.168.2.0 255.255.255.0
+ exit
+
+! --- ACLs (Access Control Lists) ---
+access-list out-in extended permit udp host 209.165.201.1 host 209.165.201.5 eq 1812
+access-list out-in extended permit ip any any
+! (Luu y: 'permit ip any any' se cho phep tat ca, cac lenh duoi co the thua)
+access-list out-in extended permit icmp any host 192.168.2.10
+access-list out-in extended permit tcp any host 192.168.2.10 eq 80
+access-list out-in extended permit tcp any host 192.168.2.10 eq 443
+access-group out-in in interface outside
+
+access-list dmz2in extended permit ip object obj-dmz object obj-in
+access-group dmz2in in interface dmz
+
+! --- SSH & AAA for ASA ---
+username admin password adminpa55
+aaa authentication ssh console LOCAL
+ssh 172.16.20.0 255.255.255.0 outside
+ssh timeout 10
+
+! --- DHCP Server ---
+dhcpd address 192.168.1.5-192.168.1.30 inside
+dhcpd option 3 ip 192.168.1.1
+dhcpd enable inside
+
+! --- MPF (Modular Policy Framework) ---
+class-map inspection_default
+ match default-inspection-traffic
+ exit
+policy-map global_policy
+ class inspection_default
+  inspect icmp
+  exit
+ service-policy global_policy global
+
+end
+write
+
+========================================================
+5. Switch S1 (Inside Switch)
+========================================================
+enable
+configure terminal
+
+! --- Basic Security ---
+service password-encryption
+enable secret ciscoenapa55
+banner motd @
+*** WARNING: Unauthorized access is strictly prohibited ***
+@
+line console 0
+ password ciscoconpa55
+ login
+ exec-timeout 5 0
+ logging synchronous
+ exit
+line vty 0 4
+ password ciscovtypa55
+ login
+ exec-timeout 5 0
+ exit
+
+! --- Interfaces & Port Security ---
+interface FastEthernet0/3
+ switchport mode trunk
+ switchport trunk native vlan 99
+ switchport nonegotiate
+ exit
+
+interface FastEthernet0/1
+ switchport mode access
+ spanning-tree portfast
+ spanning-tree bpduguard enable
+ switchport port-security
+ switchport port-security mac-address sticky
+ exit
+
+end
+write
+
+========================================================
+6. Switch S2 (Inside Switch - Optional/Redundant)
+========================================================
+enable
+configure terminal
+
+! --- Interfaces & Port Security ---
+interface FastEthernet0/2
+ switchport mode trunk
+ switchport trunk native vlan 99
+ switchport nonegotiate
+ exit
+
+interface FastEthernet0/1
+ switchport mode access
+ spanning-tree portfast
+ spanning-tree bpduguard enable
+ switchport port-security
+ switchport port-security mac-address sticky
+ exit
+
+end
+write
